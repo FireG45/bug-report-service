@@ -55,9 +55,12 @@ https://460b1cecf4f2d4bb4eeac641aff7e871@mrak-bre.ru/crash-ingest/1
 
 * `POST /crash-ingest/api/1/minidump/` — обязательная часть `upload_file_minidump` (≤20 MiB).
   Прочие файловые части (например, `godot.log`) уходят вложениями письма; `build_id` и
-  `session_id` берутся из плоских полей, JSON-поля `sentry` или `sentry[tags][...]`.
+  `session_id` берутся из плоских полей, JSON-поля `sentry`, `sentry[tags][...]` или из
+  msgpack-вложения `__sentry-event` (`tags` внутри события).
   `guid` — ключ дедупликации: повтор отвечает `2xx`, второй записи и второго письма нет.
-  Суммарный размер вложений ≤30 MiB. Тело может приходить `Transfer-Encoding: chunked`.
+  Суммарный размер вложений ≤30 MiB. Тело может приходить `Transfer-Encoding: chunked`
+  и/или с `Content-Encoding: gzip` (Crashpad): распакованное тело ограничено 32 MiB
+  (`CRASH_INGEST_MAX_DECOMPRESSED_BYTES`), при превышении — `413`.
 * `POST /crash-ingest/api/1/envelope/` — тело Envelope (≤10 MiB) сохраняется как есть
   вложением письма; счётчик крашей не увеличивается.
 

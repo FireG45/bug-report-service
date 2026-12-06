@@ -7,9 +7,14 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.multipart.MultipartHttpServletRequest;
+import ru.bre.storage.config.CrashGzipMultipartFilter;
 import ru.bre.storage.exception.CrashArtifactTooLargeException;
 import ru.bre.storage.exception.CrashIngestRejectedException;
 import ru.bre.storage.service.CrashIngestService;
+import ru.bre.storage.util.MultipartFixture;
+
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.mockito.ArgumentMatchers.any;
@@ -133,6 +138,28 @@ class CrashIngestControllerTest {
                         .file(dump())
                         .param("sentry_key", PUBLIC_KEY))
                 .andExpect(status().isPayloadTooLarge());
+    }
+
+    @Test
+    void testAcceptGzipMinidumpThroughFilter() throws Exception {
+        String boundary = "----gzipboundary";
+        byte[] raw = MultipartFixture.multipart(boundary,
+                MultipartFixture.field("guid", "guid-1"),
+                MultipartFixture.file("upload_file_minidump", "crash.dmp",
+                        "dump".getBytes(StandardCharsets.UTF_8)));
+        MockMvc gzipMvc = MockMvcBuilders.standaloneSetup(
+                        new CrashIngestController(crashIngestService, PROJECT_ID, PUBLIC_KEY, 1024))
+                .addFilters(new CrashGzipMultipartFilter(1024 * 1024, 1024 * 1024))
+                .build();
+
+        gzipMvc.perform(post("/crash-ingest/api/1/minidump/")
+                        .param("sentry_key", PUBLIC_KEY)
+                        .contentType("multipart/form-data; boundary=" + boundary)
+                        .header("Content-Encoding", "gzip")
+                        .content(MultipartFixture.gzip(raw)))
+                .andExpect(status().isOk());
+
+        verify(crashIngestService).acceptMinidump(eq(PROJECT_ID), any(MultipartHttpServletRequest.class));
     }
 
     @Test

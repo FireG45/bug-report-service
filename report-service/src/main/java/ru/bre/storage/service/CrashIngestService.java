@@ -14,8 +14,10 @@ import ru.bre.storage.exception.CrashIngestRejectedException;
 import ru.bre.storage.exception.ReportException;
 import ru.bre.storage.model.CrashReport;
 import ru.bre.storage.repository.CrashReportRepository;
+import ru.bre.storage.util.MessagePackTagsExtractor;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,10 +41,12 @@ public class CrashIngestService {
 
     public static final String MINIDUMP_PART = "upload_file_minidump";
 
+    static final String SENTRY_EVENT_PART = "__sentry-event";
     static final int MAX_TAG_LENGTH = 64;
     static final int MAX_FIELD_VALUE_LENGTH = 4096;
     static final int MAX_METADATA_FIELD_CHARS = 1024 * 1024;
     static final int MAX_SENTRY_JSON_LENGTH = 256 * 1024;
+    static final int MAX_SENTRY_EVENT_BYTES = 2 * 1024 * 1024;
     static final int MAX_SUBJECT_LENGTH = 255;
     static final int MAX_FILE_NAME_LENGTH = 100;
 
@@ -98,6 +102,16 @@ public class CrashIngestService {
                     .orElse(false);
             if (delivered) {
                 return IngestResult.DUPLICATE;
+            }
+        }
+
+        if (buildId == null || sessionId == null) {
+            Map<String, String> eventTags = sentryEventTags(files);
+            if (buildId == null) {
+                buildId = sanitizeTag(eventTags.get("build_id"));
+            }
+            if (sessionId == null) {
+                sessionId = sanitizeTag(eventTags.get("session_id"));
             }
         }
 
@@ -360,7 +374,43 @@ public class CrashIngestService {
         return values[0];
     }
 
+    private Map<String, String> sentryEventTags(Map<String, MultipartFile> files) {
+        for (Map.Entry<String, MultipartFile> entry : files.entrySet()) {
+            MultipartFile file = entry.getValue();
+            if (!isSentryEventPart(entry.getKey(), file.getOriginalFilename())) {
+                continue;
+            }
+            try (InputStream in = file.getInputStream()) {
+                return MessagePackTagsExtractor.extractTags(readAtMost(in, MAX_SENTRY_EVENT_BYTES));
+            } catch (IOException e) {
+                return Map.of();
+            }
+        }
+        return Map.of();
+    }
+
+    private boolean isSentryEventPart(String partName, String filename) {
+        return SENTRY_EVENT_PART.equals(filename)
+                || SENTRY_EVENT_PART.equals(partName)
+                || ("upload_file_" + SENTRY_EVENT_PART).equals(partName);
+    }
+
+    private byte[] readAtMost(InputStream in, int limit) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while (total < limit && (read = in.read(buffer, 0, Math.min(buffer.length, limit - total))) != -1) {
+            out.write(buffer, 0, read);
+            total += read;
+        }
+        return out.toByteArray();
+    }
+
     private String sanitizeTag(String value) {
+        if (value == null) {
+            return null;
+        }
         String sanitized = value.replaceAll("\\p{Cntrl}", "").trim();
         if (sanitized.isEmpty()) {
             return null;

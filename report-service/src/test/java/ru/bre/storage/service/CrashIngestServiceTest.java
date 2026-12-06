@@ -14,6 +14,7 @@ import ru.bre.storage.exception.CrashIngestRejectedException;
 import ru.bre.storage.exception.ReportException;
 import ru.bre.storage.model.CrashReport;
 import ru.bre.storage.repository.CrashReportRepository;
+import ru.bre.storage.util.MessagePackFixture;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,12 +28,14 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -112,6 +115,38 @@ class CrashIngestServiceTest {
         assertEquals(CrashIngestService.IngestResult.STORED, service.acceptMinidump(PROJECT_ID, request));
         assertTrue(sentSubject.get().contains("build=build-flat"));
         assertTrue(sentSubject.get().contains("session=session-flat"));
+    }
+
+    @Test
+    void testExtractsTagsFromSentryEventAttachment() {
+        MockMultipartHttpServletRequest request = new MockMultipartHttpServletRequest();
+        request.addFile(dump());
+        request.addFile(new MockMultipartFile(CrashIngestService.SENTRY_EVENT_PART,
+                CrashIngestService.SENTRY_EVENT_PART, MediaType.APPLICATION_OCTET_STREAM_VALUE,
+                MessagePackFixture.eventWithTags(Map.of("build_id", "mp-build", "session_id", "mp-session"))));
+        request.addParameter("guid", GUID);
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq("mp-build"),
+                eq("mp-session"), anyString(), anyString())).thenReturn(1);
+
+        assertEquals(CrashIngestService.IngestResult.STORED, service.acceptMinidump(PROJECT_ID, request));
+        assertTrue(sentSubject.get().contains("build=mp-build"));
+        assertTrue(sentSubject.get().contains("session=mp-session"));
+    }
+
+    @Test
+    void testBrokenSentryEventAttachmentStillStoresReport() {
+        MockMultipartHttpServletRequest request = new MockMultipartHttpServletRequest();
+        request.addFile(dump());
+        request.addFile(new MockMultipartFile(CrashIngestService.SENTRY_EVENT_PART,
+                CrashIngestService.SENTRY_EVENT_PART, MediaType.APPLICATION_OCTET_STREAM_VALUE,
+                "not-msgpack".getBytes(StandardCharsets.UTF_8)));
+        request.addParameter("guid", GUID);
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), isNull(), isNull(),
+                anyString(), anyString())).thenReturn(1);
+
+        assertEquals(CrashIngestService.IngestResult.STORED, service.acceptMinidump(PROJECT_ID, request));
+        assertFalse(sentSubject.get().contains("build="));
+        assertEquals(3, sentAttachments.size());
     }
 
     @Test
