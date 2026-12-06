@@ -45,3 +45,11 @@ telemetry:
     read-timeout: 5s
     token-ttl: 1h
   account-rate-limit-per-minute: ${TELEMETRY_ACCOUNT_RATE_LIMIT:100}
+
+crash-ingest:
+  project-id: ${CRASH_INGEST_PROJECT_ID:1}
+  public-key: ${CRASH_INGEST_PUBLIC_KEY:}
+  max-minidump-bytes: ${CRASH_INGEST_MAX_MINIDUMP_BYTES:20971520}
+  max-attachment-bytes: ${CRASH_INGEST_MAX_ATTACHMENT_BYTES:20971520}
+  max-total-bytes: ${CRASH_INGEST_MAX_TOTAL_BYTES:31457280}
+  max-envelope-bytes: ${CRASH_INGEST_MAX_ENVELOPE_BYTES:10485760}

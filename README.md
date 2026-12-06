@@ -13,6 +13,10 @@
   Токен живёт 1 час, в БД хранится только его SHA-256 хеш.
 * `POST /telemetry/batches` — приём пачки событий с Bearer-токеном, дедупликация по `event_id`,
   к событиям добавляется `player_id` аккаунта.
+* `POST /crash-ingest/api/<project>/minidump/` — приём Crashpad-минидампов Sentry (multipart,
+  в том числе chunked): дедупликация по `guid`, дамп/лог/метаданные уходят вложением в письмо.
+* `POST /crash-ingest/api/<project>/envelope/` — приём сырого Sentry Envelope, тело сохраняется
+  письмом (запись о краше не создаётся).
 * Ограничение частоты запросов (Bucket4j): 3 запроса в минуту с одного IP, при превышении — `429`.
 * `GET /get-frontend-report` — всегда возвращает `false` (feature-toggle удалён).
 * `GET /healthcheck` — проверка живости сервиса.
@@ -35,6 +39,53 @@ Report-service доступен на `http://localhost:8080`, фронтенд �
 Для локальной разработки профиль `local` разрешает CORS с `http://localhost:3000`
 (`SPRING_PROFILES_ACTIVE=local`); в проде origin задаётся через `CORS_ALLOWED_ORIGINS`.
 
+## Приём краш-репортов (Sentry Crashpad)
+
+Windows-сборки !mrak отправляют нативные краши через Sentry Godot SDK (Crashpad) на DSN:
+
+```
+https://460b1cecf4f2d4bb4eeac641aff7e871@mrak-bre.ru/crash-ingest/1
+```
+
+Публичный ключ DSN задаётся `CRASH_INGEST_PUBLIC_KEY` (совпадает с `.env.example`), номер
+проекта — `CRASH_INGEST_PROJECT_ID` (по умолчанию `1`). Ключ публичен, потому что зашит в
+клиентскую сборку; защита — проверка проекта и ключа, лимиты частоты и размеров. Steam-токен
+не требуется: запросы шлёт отдельный процесс Crashpad. Без настроенного ключа маршрут отвечает
+`503`.
+
+* `POST /crash-ingest/api/1/minidump/` — обязательная часть `upload_file_minidump` (≤20 MiB).
+  Прочие файловые части (например, `godot.log`) уходят вложениями письма; `build_id` и
+  `session_id` берутся из плоских полей, JSON-поля `sentry` или `sentry[tags][...]`.
+  `guid` — ключ дедупликации: повтор отвечает `2xx`, второй записи и второго письма нет.
+  Суммарный размер вложений ≤30 MiB. Тело может приходить `Transfer-Encoding: chunked`.
+* `POST /crash-ingest/api/1/envelope/` — тело Envelope (≤10 MiB) сохраняется как есть
+  вложением письма; счётчик крашей не увеличивается.
+
+Файлы не хранятся на сервере: дамп, лог и `crash-metadata.json` приходят письмом на
+`EMAIL_USERNAME`. В `crash_reports` остаются `report_id`, `project_id`, `crashpad_guid`,
+`received_at`, `build_id`, `session_id`, тема письма, размеры и sha256 вложений. Письмо
+ищется в ящике по `report=<report_id>` или `session=<session_id>`.
+
+Найти отчёт и события того же запуска:
+
+```sql
+SELECT report_id, received_at, build_id, session_id, email_subject, email_sent_at
+FROM crash_reports
+WHERE session_id = '<session_id>';
+
+SELECT event_seq, occurred_at, name, level_id, mission_id, properties
+FROM telemetry_events
+WHERE session_id = CAST('<session_id>' AS uuid)
+ORDER BY event_seq;
+```
+
+Если письмо не ушло, запись остаётся с `email_sent_at IS NULL`, сервер отвечает `5xx`,
+а повторная доставка с тем же `guid` досылает письмо без второй записи. Срок хранения
+дампов задаётся политикой почтового ящика.
+
+Для прода добавить `CRASH_INGEST_PROJECT_ID` и `CRASH_INGEST_PUBLIC_KEY` в `.env` и
+обновить nginx: `cp nginx.conf /etc/nginx/sites-enabled/mrak-bre.ru && nginx -t && systemctl reload nginx`.
+
 ## Мониторинг
 
 `monitoring/healthcheck.sh` — долгоживущий процесс на хосте: проверяет readiness,
@@ -51,15 +102,18 @@ Report-service доступен на `http://localhost:8080`, фронтенд �
 
 Godot-клиент → `report-service` → SMTP-письмо с вложениями. Браузерная форма багрепорта
 оставлена для совместимости, но отключена (`/get-frontend-report` всегда `false`).
+Краши Crashpad идут тем же путём: файлы сохраняются вложением письма, в БД — только метаданные.
 
 ### Report Service
 
 Spring Boot приложение:
 
-* принимает баг-репорты;
-* отправляет письмо через `smtp.yandex.ru` (JavaMail), прикладывая скриншот и лог;
+* принимает баг-репорты и краш-репорты Sentry Crashpad;
+* отправляет письмо через `smtp.yandex.ru` (JavaMail), прикладывая скриншот, лог,
+  минидамп и метаданные;
 * принимает телеметрию Playtest в PostgreSQL: обменивает Steam-билет на токен,
   проверяет лицензию аккаунта и пишет события с внутренним `player_id`;
+* хранит метаданные крашей в PostgreSQL с дедупликацией по Crashpad `guid`;
 * ограничивает частоту запросов и отдаёт healthcheck.
 
 ## Технологии

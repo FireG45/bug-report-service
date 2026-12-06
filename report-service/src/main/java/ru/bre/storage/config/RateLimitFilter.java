@@ -47,6 +47,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
             bucket = resolveBatchBucket(ip);
         } else if (isAuthEndpoint(path)) {
             bucket = resolveAuthBucket(ip);
+        } else if (isCrashIngestEndpoint(path)) {
+            bucket = resolveCrashBucket(ip);
         } else {
             bucket = resolveBucket(ip);
         }
@@ -73,6 +75,10 @@ public class RateLimitFilter extends OncePerRequestFilter {
         return path.startsWith("/telemetry/auth/steam");
     }
 
+    private boolean isCrashIngestEndpoint(String path) {
+        return path.startsWith("/crash-ingest/");
+    }
+
     private Bucket createNewBucket() {
         Bandwidth limit = Bandwidth.classic(3, Refill.intervally(1, Duration.ofMinutes(1)));
         return Bucket.builder().addLimit(limit).build();
@@ -88,6 +94,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
         return Bucket.builder().addLimit(limit).build();
     }
 
+    private Bucket createCrashBucket() {
+        Bandwidth limit = Bandwidth.classic(30, Refill.intervally(15, Duration.ofMinutes(1)));
+        return Bucket.builder().addLimit(limit).build();
+    }
+
     private Bucket resolveBucket(String ip) {
         return cache.get(ip, k -> createNewBucket());
     }
@@ -98,5 +109,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     private Bucket resolveAuthBucket(String ip) {
         return cache.get("auth:" + ip, k -> createAuthBucket());
+    }
+
+    private Bucket resolveCrashBucket(String ip) {
+        return cache.get("crash:" + ip, k -> createCrashBucket());
     }
 }
