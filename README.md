@@ -57,17 +57,20 @@ https://460b1cecf4f2d4bb4eeac641aff7e871@mrak-bre.ru/crash-ingest/1
   Прочие файловые части (например, `godot.log`) уходят вложениями письма; `build_id` и
   `session_id` берутся из плоских полей, JSON-поля `sentry`, `sentry[tags][...]` или из
   msgpack-вложения `__sentry-event` (`tags` внутри события).
-  `guid` — ключ дедупликации: повтор отвечает `2xx`, второй записи и второго письма нет.
+  `guid` — идентификатор клиента Crashpad. Дедупликация — по `(project_id, SHA-256 минидампа)`:
+  повторная отправка того же `.dmp` отвечает `2xx`, второй записи и второго письма нет,
+  а разные падения одного клиента дают отдельные записи и письма.
   Суммарный размер вложений ≤30 MiB. Тело может приходить `Transfer-Encoding: chunked`
   и/или с `Content-Encoding: gzip` (Crashpad): распакованное тело ограничено 32 MiB
   (`CRASH_INGEST_MAX_DECOMPRESSED_BYTES`), при превышении — `413`.
 * `POST /crash-ingest/api/1/envelope/` — тело Envelope (≤10 MiB) сохраняется как есть
-  вложением письма; счётчик крашей не увеличивается.
+  вложением письма; счётчик крашей не увеличивается. Служебные session-конверты
+  (`{"type":"session"}`) принимаются, но письмом не отправляются.
 
 Файлы не хранятся на сервере: дамп, лог и `crash-metadata.json` приходят письмом на
-`EMAIL_USERNAME`. В `crash_reports` остаются `report_id`, `project_id`, `crashpad_guid`,
-`received_at`, `build_id`, `session_id`, тема письма, размеры и sha256 вложений. Письмо
-ищется в ящике по `report=<report_id>` или `session=<session_id>`.
+`EMAIL_USERNAME`. В `crash_reports` остаются `report_id`, `project_id`, `crashpad_guid`
+(ID клиента), `dump_sha256`, `received_at`, `build_id`, `session_id`, тема письма, размеры
+и sha256 вложений. Письмо ищется в ящике по `report=<report_id>` или `session=<session_id>`.
 
 Найти отчёт и события того же запуска:
 

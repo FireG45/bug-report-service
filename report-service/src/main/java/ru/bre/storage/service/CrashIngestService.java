@@ -96,25 +96,6 @@ public class CrashIngestService {
         String buildId = extractTag(parameters, "build_id");
         String sessionId = extractTag(parameters, "session_id");
 
-        if (guid != null) {
-            boolean delivered = repository.findByProjectIdAndCrashpadGuid(projectId, guid)
-                    .map(report -> report.getEmailSentAt() != null)
-                    .orElse(false);
-            if (delivered) {
-                return IngestResult.DUPLICATE;
-            }
-        }
-
-        if (buildId == null || sessionId == null) {
-            Map<String, String> eventTags = sentryEventTags(files);
-            if (buildId == null) {
-                buildId = sanitizeTag(eventTags.get("build_id"));
-            }
-            if (sessionId == null) {
-                sessionId = sanitizeTag(eventTags.get("session_id"));
-            }
-        }
-
         UUID reportId = UUID.randomUUID();
         List<File> tempFiles = new ArrayList<>();
         try {
@@ -122,7 +103,26 @@ public class CrashIngestService {
             String dumpName = safeName(guid != null ? guid : reportId.toString()) + ".dmp";
             Set<String> usedNames = new HashSet<>();
             usedNames.add(dumpName);
-            attachments.add(store(dump, dumpName, tempFiles));
+            StoredAttachment dumpAttachment = store(dump, dumpName, tempFiles);
+            attachments.add(dumpAttachment);
+
+            String dumpSha256 = dumpAttachment.sha256();
+            boolean delivered = repository.findByProjectIdAndDumpSha256(projectId, dumpSha256)
+                    .map(report -> report.getEmailSentAt() != null)
+                    .orElse(false);
+            if (delivered) {
+                return IngestResult.DUPLICATE;
+            }
+
+            if (buildId == null || sessionId == null) {
+                Map<String, String> eventTags = sentryEventTags(files);
+                if (buildId == null) {
+                    buildId = sanitizeTag(eventTags.get("build_id"));
+                }
+                if (sessionId == null) {
+                    sessionId = sanitizeTag(eventTags.get("session_id"));
+                }
+            }
 
             for (Map.Entry<String, MultipartFile> entry : files.entrySet()) {
                 if (MINIDUMP_PART.equals(entry.getKey()) || entry.getValue().isEmpty()) {
@@ -140,14 +140,12 @@ public class CrashIngestService {
                     uniqueName("crash-metadata.json", usedNames), tempFiles));
 
             String subject = buildSubject(reportId, buildId, sessionId);
-            int inserted = repository.insertIfAbsent(reportId.toString(), projectId, guid, buildId, sessionId,
-                    subject, attachmentDescriptorsJson(attachments));
+            int inserted = repository.insertIfAbsent(reportId.toString(), projectId, guid, dumpSha256,
+                    buildId, sessionId, subject, attachmentDescriptorsJson(attachments));
 
             IngestResult result = IngestResult.STORED;
             if (inserted == 0) {
-                Optional<CrashReport> pending = guid == null
-                        ? Optional.empty()
-                        : repository.findByProjectIdAndCrashpadGuid(projectId, guid);
+                Optional<CrashReport> pending = repository.findByProjectIdAndDumpSha256(projectId, dumpSha256);
                 if (pending.isEmpty() || pending.get().getEmailSentAt() != null) {
                     return IngestResult.DUPLICATE;
                 }
@@ -167,6 +165,9 @@ public class CrashIngestService {
     }
 
     public void acceptEnvelope(String projectId, byte[] body) {
+        if (isSessionOnlyEnvelope(body)) {
+            return;
+        }
         Instant receivedAt = Instant.now();
         String eventId = envelopeEventId(body);
         String suffix = eventId != null ? eventId : String.valueOf(receivedAt.toEpochMilli());
@@ -193,11 +194,8 @@ public class CrashIngestService {
     }
 
     private String envelopeEventId(byte[] body) {
-        int end = 0;
-        while (end < body.length && body[end] != '\n') {
-            end++;
-        }
-        if (end == 0 || end > 4096) {
+        int end = lineEnd(body, 0);
+        if (end <= 0 || end > 4096) {
             return null;
         }
         try {
@@ -207,6 +205,34 @@ public class CrashIngestService {
         } catch (JsonProcessingException e) {
             return null;
         }
+    }
+
+    private boolean isSessionOnlyEnvelope(byte[] body) {
+        int envelopeHeaderEnd = lineEnd(body, 0);
+        if (envelopeHeaderEnd < 0) {
+            return false;
+        }
+        int itemHeaderStart = envelopeHeaderEnd + 1;
+        int itemHeaderEnd = lineEnd(body, itemHeaderStart);
+        if (itemHeaderEnd < 0 || itemHeaderEnd - itemHeaderStart > 4096) {
+            return false;
+        }
+        try {
+            JsonNode itemHeader = objectMapper.readTree(
+                    new String(body, itemHeaderStart, itemHeaderEnd - itemHeaderStart, StandardCharsets.UTF_8));
+            return "session".equals(itemHeader.path("type").asText());
+        } catch (JsonProcessingException e) {
+            return false;
+        }
+    }
+
+    private int lineEnd(byte[] body, int start) {
+        for (int i = start; i < body.length; i++) {
+            if (body[i] == '\n') {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private StoredAttachment store(MultipartFile file, String name, List<File> tempFiles) {

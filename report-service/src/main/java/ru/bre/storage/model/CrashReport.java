@@ -33,6 +33,9 @@ public class CrashReport {
     @Column(name = "crashpad_guid", length = 64)
     private String crashpadGuid;
 
+    @Column(name = "dump_sha256", length = 64)
+    private String dumpSha256;
+
     @Column(name = "received_at", nullable = false)
     private Instant receivedAt;
 

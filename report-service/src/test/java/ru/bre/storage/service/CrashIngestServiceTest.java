@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.springframework.http.MediaType;
@@ -18,7 +19,10 @@ import ru.bre.storage.util.MessagePackFixture;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +43,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -48,6 +53,7 @@ class CrashIngestServiceTest {
     private static final String PROJECT_ID = "1";
     private static final String GUID = "2b0c1b43-7bdf-4d9f-a3c4-6d4a0b9c3f11";
     private static final String SESSION_ID = "eaa55e3a-cad1-4da8-821d-aed33c44bc82";
+    private static final String DUMP_SHA256 = sha256Hex("dump-bytes");
 
     @Mock
     private CrashReportRepository repository;
@@ -80,8 +86,8 @@ class CrashIngestServiceTest {
 
     @Test
     void testAcceptsMinidumpAndEmailsDumpLogAndMetadata() throws Exception {
-        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq("playtest-0.3.0"),
-                eq(SESSION_ID), anyString(), anyString())).thenReturn(1);
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq(DUMP_SHA256),
+                eq("playtest-0.3.0"), eq(SESSION_ID), anyString(), anyString())).thenReturn(1);
 
         CrashIngestService.IngestResult result = service.acceptMinidump(PROJECT_ID, requestWithSentryTags());
 
@@ -103,8 +109,8 @@ class CrashIngestServiceTest {
 
     @Test
     void testExtractsTagsFromFlatFields() {
-        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq("build-flat"),
-                eq("session-flat"), anyString(), anyString())).thenReturn(1);
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq(DUMP_SHA256),
+                eq("build-flat"), eq("session-flat"), anyString(), anyString())).thenReturn(1);
 
         MockMultipartHttpServletRequest request = new MockMultipartHttpServletRequest();
         request.addFile(dump());
@@ -125,7 +131,7 @@ class CrashIngestServiceTest {
                 CrashIngestService.SENTRY_EVENT_PART, MediaType.APPLICATION_OCTET_STREAM_VALUE,
                 MessagePackFixture.eventWithTags(Map.of("build_id", "mp-build", "session_id", "mp-session"))));
         request.addParameter("guid", GUID);
-        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq("mp-build"),
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq(DUMP_SHA256), eq("mp-build"),
                 eq("mp-session"), anyString(), anyString())).thenReturn(1);
 
         assertEquals(CrashIngestService.IngestResult.STORED, service.acceptMinidump(PROJECT_ID, request));
@@ -141,7 +147,7 @@ class CrashIngestServiceTest {
                 CrashIngestService.SENTRY_EVENT_PART, MediaType.APPLICATION_OCTET_STREAM_VALUE,
                 "not-msgpack".getBytes(StandardCharsets.UTF_8)));
         request.addParameter("guid", GUID);
-        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), isNull(), isNull(),
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq(DUMP_SHA256), isNull(), isNull(),
                 anyString(), anyString())).thenReturn(1);
 
         assertEquals(CrashIngestService.IngestResult.STORED, service.acceptMinidump(PROJECT_ID, request));
@@ -150,23 +156,38 @@ class CrashIngestServiceTest {
     }
 
     @Test
-    void testDuplicateGuidIsNotEmailed() {
-        when(repository.findByProjectIdAndCrashpadGuid(PROJECT_ID, GUID))
+    void testSameDumpIsNotEmailedRegardlessOfGuid() {
+        when(repository.findByProjectIdAndDumpSha256(PROJECT_ID, DUMP_SHA256))
                 .thenReturn(Optional.of(report(Instant.now())));
 
         assertEquals(CrashIngestService.IngestResult.DUPLICATE,
-                service.acceptMinidump(PROJECT_ID, requestWithSentryTags()));
+                service.acceptMinidump(PROJECT_ID, requestWithSentryTags("another-client-guid")));
 
-        verify(repository, never()).insertIfAbsent(anyString(), anyString(), any(), any(), any(),
+        verify(repository, never()).insertIfAbsent(anyString(), anyString(), any(), any(), any(), any(),
                 anyString(), anyString());
         verifyNoInteractions(reportService);
     }
 
     @Test
+    void testDifferentCrashesOfSameClientCreateTwoReports() {
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), any(), any(), any(),
+                anyString(), anyString())).thenReturn(1);
+
+        service.acceptMinidump(PROJECT_ID, requestWithDump(GUID, "first-crash-dump"));
+        service.acceptMinidump(PROJECT_ID, requestWithDump(GUID, "second-crash-dump"));
+
+        ArgumentCaptor<String> shaCaptor = ArgumentCaptor.forClass(String.class);
+        verify(repository, times(2)).insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), shaCaptor.capture(),
+                any(), any(), anyString(), anyString());
+        assertEquals(2, new HashSet<>(shaCaptor.getAllValues()).size());
+        verify(reportService, times(2)).sendEmail(anyString(), anyString(), anyList());
+    }
+
+    @Test
     void testRedeliversEmailForStoredButUnsentReport() {
         CrashReport pending = report(null);
-        when(repository.findByProjectIdAndCrashpadGuid(PROJECT_ID, GUID)).thenReturn(Optional.of(pending));
-        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), any(), any(),
+        when(repository.findByProjectIdAndDumpSha256(PROJECT_ID, DUMP_SHA256)).thenReturn(Optional.of(pending));
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq(DUMP_SHA256), any(), any(),
                 anyString(), anyString())).thenReturn(0);
 
         assertEquals(CrashIngestService.IngestResult.REDELIVERED,
@@ -178,7 +199,7 @@ class CrashIngestServiceTest {
 
     @Test
     void testSmtpFailureLeavesReportForRetry() {
-        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), any(), any(),
+        when(repository.insertIfAbsent(anyString(), eq(PROJECT_ID), eq(GUID), eq(DUMP_SHA256), any(), any(),
                 anyString(), anyString())).thenReturn(1);
         doThrow(new ReportException(new IllegalStateException("smtp down")))
                 .when(reportService).sendEmail(anyString(), anyString(), anyList());
@@ -218,14 +239,36 @@ class CrashIngestServiceTest {
         verifyNoInteractions(repository);
     }
 
+    @Test
+    void testSessionEnvelopeIsNotEmailed() {
+        byte[] body = "{\"event_id\":\"abc123\"}\n{\"type\":\"session\"}\n{\"sid\":\"x\"}\n"
+                .getBytes(StandardCharsets.UTF_8);
+
+        service.acceptEnvelope(PROJECT_ID, body);
+
+        verifyNoInteractions(reportService);
+    }
+
     private MockMultipartHttpServletRequest requestWithSentryTags() {
+        return requestWithSentryTags(GUID);
+    }
+
+    private MockMultipartHttpServletRequest requestWithSentryTags(String guid) {
         MockMultipartHttpServletRequest request = new MockMultipartHttpServletRequest();
         request.addFile(dump());
         request.addFile(new MockMultipartFile("attachment0", "godot.log",
                 MediaType.TEXT_PLAIN_VALUE, "log-bytes".getBytes(StandardCharsets.UTF_8)));
-        request.addParameter("guid", GUID);
+        request.addParameter("guid", guid);
         request.addParameter("sentry",
                 "{\"tags\":{\"build_id\":\"playtest-0.3.0\",\"session_id\":\"" + SESSION_ID + "\"}}");
+        return request;
+    }
+
+    private MockMultipartHttpServletRequest requestWithDump(String guid, String dumpContent) {
+        MockMultipartHttpServletRequest request = new MockMultipartHttpServletRequest();
+        request.addFile(new MockMultipartFile(CrashIngestService.MINIDUMP_PART, "crash.dmp",
+                MediaType.APPLICATION_OCTET_STREAM_VALUE, dumpContent.getBytes(StandardCharsets.UTF_8)));
+        request.addParameter("guid", guid);
         return request;
     }
 
@@ -239,9 +282,24 @@ class CrashIngestServiceTest {
         report.setReportId(UUID.randomUUID());
         report.setProjectId(PROJECT_ID);
         report.setCrashpadGuid(GUID);
+        report.setDumpSha256(DUMP_SHA256);
         report.setReceivedAt(Instant.now());
         report.setEmailSubject("[crash] !mrak report=" + report.getReportId());
         report.setEmailSentAt(emailSentAt);
         return report;
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                hex.append(Character.forDigit((b >> 4) & 0x0f, 16));
+                hex.append(Character.forDigit(b & 0x0f, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 }
